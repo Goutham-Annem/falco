@@ -16,6 +16,7 @@ limitations under the License.
 */
 
 #include <nlohmann/json.hpp>
+#include <libsinsp/utils.h>
 
 #include "compat.h"
 #include "formats.h"
@@ -35,6 +36,13 @@ falco_formats::falco_formats(std::shared_ptr<const falco_engine> engine,
         m_time_format_iso_8601(time_format_iso_8601) {}
 
 falco_formats::~falco_formats() {}
+
+// Sanitizes the provided string. It is no-op in case the string is already sanitized.
+static void sanitize_string_in_place(std::string &str) {
+	if(std::string storage; sanitize_string(str, storage).data() != str.data()) {
+		str.swap(storage);
+	}
+}
 
 std::string falco_formats::format_event(sinsp_evt *evt,
                                         const std::string &rule,
@@ -64,10 +72,12 @@ std::string falco_formats::format_event(sinsp_evt *evt,
 	// The classic Falco output prefix with time and priority e.g. "13:53:31.726060287: Critical"
 	std::string prefix;
 	prefix_formatter->tostring_withformat(evt, prefix, sinsp_evt_formatter::OF_NORMAL);
+	sanitize_string_in_place(prefix);
 
 	// The formatted rule message/output
 	std::string message;
 	message_formatter->tostring_withformat(evt, message, sinsp_evt_formatter::OF_NORMAL);
+	sanitize_string_in_place(message);
 
 	// The complete Falco output, e.g. "13:53:31.726060287: Critical Some Event Description
 	// (proc_exe=bash)..."
@@ -76,16 +86,6 @@ std::string falco_formats::format_event(sinsp_evt *evt,
 	if(message_formatter->get_output_format() == sinsp_evt_formatter::OF_NORMAL) {
 		return output;
 	} else if(message_formatter->get_output_format() == sinsp_evt_formatter::OF_JSON) {
-		std::string json_fields_message;
-		std::string json_fields_prefix;
-
-		// Resolve message fields
-		if(m_json_include_output_fields_property) {
-			message_formatter->tostring(evt, json_fields_message);
-		}
-		// Resolve prefix (e.g. time) fields
-		prefix_formatter->tostring(evt, json_fields_prefix);
-
 		// For JSON output, the formatter returned a json-as-text
 		// object containing all the fields in the original format
 		// message as well as the event time in ns. Use this to build
@@ -124,9 +124,23 @@ std::string falco_formats::format_event(sinsp_evt *evt,
 		}
 
 		if(m_json_include_output_fields_property) {
-			event["output_fields"] = nlohmann::json::parse(json_fields_message);
+			std::string sanitized_str_storage;
 
-			auto prefix_fields = nlohmann::json::parse(json_fields_prefix);
+			// Resolve message fields
+			std::string json_fields_message;
+			message_formatter->tostring(evt, json_fields_message);
+			const auto sanitized_message =
+			        sanitize_string(json_fields_message, sanitized_str_storage);
+			event["output_fields"] =
+			        nlohmann::json::parse(sanitized_message.cbegin(), sanitized_message.cend());
+
+			// Resolve prefix (e.g. time) fields
+			std::string json_fields_prefix;
+			prefix_formatter->tostring(evt, json_fields_prefix);
+			const auto sanitized_prefix =
+			        sanitize_string(json_fields_prefix, sanitized_str_storage);
+			auto prefix_fields =
+			        nlohmann::json::parse(sanitized_prefix.cbegin(), sanitized_prefix.cend());
 			if(prefix_fields.is_object()) {
 				for(auto const &el : prefix_fields.items()) {
 					event["output_fields"][el.key()] = el.value();
@@ -150,7 +164,10 @@ std::string falco_formats::format_event(sinsp_evt *evt,
 					field_formatter->tostring_withformat(evt,
 					                                     json_field_map,
 					                                     sinsp_evt_formatter::OF_JSON);
-					auto json_obj = nlohmann::json::parse(json_field_map);
+					const auto sanitized_field =
+					        sanitize_string(json_field_map, sanitized_str_storage);
+					auto json_obj =
+					        nlohmann::json::parse(sanitized_field.cbegin(), sanitized_field.cend());
 					event["output_fields"][ef.first] = json_obj[ef.first];
 				} else {
 					event["output_fields"][ef.first] = format_string(evt, fformat, source);
@@ -173,7 +190,7 @@ std::string falco_formats::format_string(sinsp_evt *evt,
 
 	formatter = m_falco_engine->create_formatter(source, format);
 	formatter->tostring_withformat(evt, line, sinsp_evt_formatter::OF_NORMAL);
-
+	sanitize_string_in_place(line);
 	return line;
 }
 
@@ -194,6 +211,10 @@ std::map<std::string, std::string> falco_formats::get_field_values(
 
 	if(!formatter->get_field_values(evt, ret)) {
 		throw falco_exception("Could not extract all field values from event");
+	}
+
+	for(auto &[_, value] : ret) {
+		sanitize_string_in_place(value);
 	}
 
 	return ret;
